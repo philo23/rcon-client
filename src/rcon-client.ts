@@ -5,6 +5,8 @@ const SERVERDATA_AUTH_RESPONSE = 2;
 const SERVERDATA_EXECCOMMAND = 2;
 const SERVERDATA_RESPONSE_VALUE = 0;
 const TERMINATOR_SIZE = 2;
+const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+const DEFAULT_RESPONSE_TIMEOUT_MS = 10_000;
 
 type PendingResponse = {
   resolve: (packet: RconPacket) => void;
@@ -20,6 +22,8 @@ type RconPacket = {
 type RconClientOptions = {
   verbose?: boolean;
   log?: (message: string) => void;
+  connectTimeoutMs?: number;
+  responseTimeoutMs?: number;
 };
 
 export class RconClient {
@@ -27,6 +31,8 @@ export class RconClient {
   readonly #port: number;
   readonly #verbose: boolean;
   readonly #log: (message: string) => void;
+  readonly #connectTimeoutMs: number;
+  readonly #responseTimeoutMs: number;
   #socket?: net.Socket;
   #nextId = 1;
   #buffer = Buffer.alloc(0);
@@ -38,6 +44,8 @@ export class RconClient {
     this.#port = port;
     this.#verbose = options.verbose ?? false;
     this.#log = options.log ?? (() => undefined);
+    this.#connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    this.#responseTimeoutMs = options.responseTimeoutMs ?? DEFAULT_RESPONSE_TIMEOUT_MS;
   }
 
   async connect(password: string): Promise<void> {
@@ -62,8 +70,50 @@ export class RconClient {
     });
 
     await new Promise<void>((resolve, reject) => {
-      socket.once("connect", resolve);
-      socket.once("error", reject);
+      let settled = false;
+      const timeout = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+
+        settled = true;
+        const error = new Error(`Connection timed out after ${this.#connectTimeoutMs}ms.`);
+        this.#debug(error.message);
+        cleanup();
+        socket.destroy(error);
+        this.#socket = undefined;
+        reject(error);
+      }, this.#connectTimeoutMs);
+
+      const cleanup = () => {
+        clearTimeout(timeout);
+        socket.off("connect", onConnect);
+        socket.off("error", onError);
+      };
+
+      const onConnect = () => {
+        if (settled) {
+          return;
+        }
+
+        settled = true;
+        cleanup();
+        resolve();
+      };
+
+      const onError = (error: Error) => {
+        if (settled) {
+          return;
+        }
+
+        settled = true;
+        cleanup();
+        this.#socket = undefined;
+        reject(error);
+      };
+
+      socket.once("connect", onConnect);
+      socket.once("error", onError);
     });
 
     this.#debug("connected");
@@ -72,7 +122,7 @@ export class RconClient {
     this.#debug(`auth request sent id=${id}`);
 
     while (true) {
-      const packet = await this.#waitForPacket(id);
+      const packet = await this.#waitForPacket(id, `Authentication timed out after ${this.#responseTimeoutMs}ms.`);
 
       if (packet.type === SERVERDATA_AUTH_RESPONSE) {
         this.#debug(`auth accepted id=${id}`);
@@ -91,7 +141,10 @@ export class RconClient {
     await this.#send(sentinelId, SERVERDATA_EXECCOMMAND, "");
 
     while (true) {
-      const packet = await this.#waitForAny([commandId, sentinelId]);
+      const packet = await this.#waitForAny(
+        [commandId, sentinelId],
+        `Command timed out after ${this.#responseTimeoutMs}ms.`,
+      );
 
       if (packet.id === sentinelId) {
         this.#debug(`command complete id=${commandId} bytes=${responses.join("").length}`);
@@ -151,7 +204,7 @@ export class RconClient {
     this.#pending.set(id, nextWaiters);
   }
 
-  #waitForPacket(id: number): Promise<RconPacket> {
+  #waitForPacket(id: number, timeoutMessage?: string): Promise<RconPacket> {
     const queued = this.#received.get(id);
     const packet = queued?.shift();
 
@@ -164,12 +217,17 @@ export class RconClient {
     }
 
     return new Promise<RconPacket>((resolve, reject) => {
+      const timeout = this.#createResponseTimeout(timeoutMessage, () => this.#removeWaiter(id, waiter), reject);
       const waiter: PendingResponse = {
         resolve: (packet) => {
+          clearTimeout(timeout);
           this.#removeWaiter(id, waiter);
           resolve(packet);
         },
-        reject,
+        reject: (error) => {
+          clearTimeout(timeout);
+          reject(error);
+        },
       };
       const waiters = this.#pending.get(id) ?? [];
       waiters.push(waiter);
@@ -177,7 +235,7 @@ export class RconClient {
     });
   }
 
-  #waitForAny(ids: number[]): Promise<RconPacket> {
+  #waitForAny(ids: number[], timeoutMessage?: string): Promise<RconPacket> {
     for (const id of ids) {
       const queued = this.#received.get(id);
       const packet = queued?.shift();
@@ -195,10 +253,13 @@ export class RconClient {
       const waiters: Array<{ id: number; waiter: PendingResponse }> = [];
 
       const cleanup = () => {
+        clearTimeout(timeout);
         for (const entry of waiters) {
           this.#removeWaiter(entry.id, entry.waiter);
         }
       };
+
+      const timeout = this.#createResponseTimeout(timeoutMessage, cleanup, reject);
 
       for (const id of ids) {
         const waiter: PendingResponse = {
@@ -275,6 +336,23 @@ export class RconClient {
 
     this.#pending.clear();
     this.#received.clear();
+  }
+
+  #createResponseTimeout(
+    timeoutMessage: string | undefined,
+    cleanup: () => void,
+    reject: (error: Error) => void,
+  ): NodeJS.Timeout | undefined {
+    if (timeoutMessage === undefined) {
+      return undefined;
+    }
+
+    return setTimeout(() => {
+      const error = new Error(timeoutMessage);
+      this.#debug(error.message);
+      cleanup();
+      reject(error);
+    }, this.#responseTimeoutMs);
   }
 
   #debug(message: string): void {

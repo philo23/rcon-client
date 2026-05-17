@@ -55,6 +55,24 @@ test("accepts SRCDS auth response ordering", async () => {
   }
 });
 
+test("times out when authentication receives no response", async () => {
+  const server = net.createServer((socket) => {
+    socket.on("data", () => undefined);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert(address && typeof address === "object");
+
+  const client = new RconClient("127.0.0.1", address.port, { responseTimeoutMs: 10 });
+
+  try {
+    await assert.rejects(() => client.connect("secret"), /Authentication timed out after 10ms/);
+  } finally {
+    client.disconnect();
+    server.close();
+  }
+});
+
 async function startFakeServer(handlePacket) {
   const server = net.createServer((socket) => {
     let buffer = Buffer.alloc(0);
