@@ -57,7 +57,7 @@ test("interactive shell shows meta help", async () => {
     },
   );
 
-  assert.match(output.text, /Meta commands: \.help, \.exit, \.quit/);
+  assert.match(output.text, /Meta commands: \.help, \.highlight \[text\|\/regex\/i\], \.exit, \.quit/);
 });
 
 test("interactive shell colours prompt and responses when enabled", async () => {
@@ -98,6 +98,148 @@ test("interactive shell omits colours when disabled", async () => {
 
   assert.doesNotMatch(output.text, /\u001B\[/);
   assert.match(output.text, /players: 10\/32/);
+});
+
+test("interactive shell highlights literal matches when colours are enabled", async () => {
+  const output = createOutput();
+
+  await runShell(
+    {
+      async command() {
+        return "example map example";
+      },
+    },
+    {
+      input: Readable.from([".highlight example\n", "status\n", ".quit\n"]),
+      output,
+    },
+    { color: true },
+  );
+
+  assert.match(output.text, /\u001B\[36m\u001B\[43mexample\u001B\[49m map \u001B\[43mexample\u001B\[49m\n\u001B\[39m/);
+});
+
+test("interactive shell highlights regex matches when colours are enabled", async () => {
+  const output = createOutput();
+
+  await runShell(
+    {
+      async command() {
+        return "server 127.0.0.1:27015 ready";
+      },
+    },
+    {
+      input: Readable.from([".highlight /\\d+\\.\\d+\\.\\d+\\.\\d+:\\d+/\n", "status\n", ".quit\n"]),
+      output,
+    },
+    { color: true },
+  );
+
+  assert.match(output.text, /server \u001B\[43m127\.0\.0\.1:27015\u001B\[49m ready/);
+});
+
+test("interactive shell highlights case-insensitive regex matches", async () => {
+  const output = createOutput();
+
+  await runShell(
+    {
+      async command() {
+        return "Example example EXAMPLE";
+      },
+    },
+    {
+      input: Readable.from([".highlight /example/i\n", "status\n", ".quit\n"]),
+      output,
+    },
+    { color: true },
+  );
+
+  assert.match(
+    output.text,
+    /\u001B\[43mExample\u001B\[49m \u001B\[43mexample\u001B\[49m \u001B\[43mEXAMPLE\u001B\[49m/,
+  );
+});
+
+test("interactive shell clears highlight with bare highlight command", async () => {
+  const output = createOutput();
+
+  await runShell(
+    {
+      async command() {
+        return "example";
+      },
+    },
+    {
+      input: Readable.from([".highlight example\n", ".highlight\n", "status\n", ".quit\n"]),
+      output,
+    },
+    { color: true },
+  );
+
+  assert.match(output.text, /Highlighting cleared/);
+  assert.doesNotMatch(output.text, /\u001B\[43mexample\u001B\[49m/);
+});
+
+test("interactive shell shows highlight usage when there is no active highlight to clear", async () => {
+  const commands = [];
+  const output = createOutput();
+
+  await runShell(
+    {
+      async command(command) {
+        commands.push(command);
+        return "";
+      },
+    },
+    {
+      input: Readable.from([".highlight\n", ".quit\n"]),
+      output,
+    },
+  );
+
+  assert.deepEqual(commands, []);
+  assert.match(output.text, /Usage: \.highlight <text\|\/regex\/i>/);
+});
+
+test("interactive shell accepts highlight commands without colours", async () => {
+  const output = createOutput();
+
+  await runShell(
+    {
+      async command() {
+        return "example";
+      },
+    },
+    {
+      input: Readable.from([".highlight example\n", "status\n", ".quit\n"]),
+      output,
+    },
+    { color: false },
+  );
+
+  assert.doesNotMatch(output.text, /\u001B\[/);
+  assert.match(output.text, /example/);
+});
+
+test("interactive shell reports invalid highlight regexes", async () => {
+  const commands = [];
+  const output = createOutput();
+
+  await runShell(
+    {
+      async command(command) {
+        commands.push(command);
+        return "";
+      },
+    },
+    {
+      input: Readable.from([".highlight /[/\n", ".quit\n"]),
+      output,
+    },
+  );
+
+  assert.deepEqual(commands, []);
+  assert.match(output.text, /Invalid highlight regex/);
 });
 
 test("colour support respects tty support and opt-outs", () => {

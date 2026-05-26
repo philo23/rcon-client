@@ -26,6 +26,11 @@ type ColorSupportStream = NodeJS.WritableStream & {
 const EXIT_WARNING =
   "The command `exit` is sent to the server and may shut it down. To disconnect from RCON, type `.exit` or `.quit`, or press Ctrl+C. Type `exit` again to send it to the server.\n";
 
+type HighlightPattern = {
+  source: string;
+  regex: RegExp;
+};
+
 async function main(): Promise<void> {
   const binaryName = path.basename(process.argv[1] ?? "rcon");
   const options = parseArgs(process.argv.slice(2), binaryName);
@@ -130,6 +135,7 @@ export async function runShell(
   const colors = createColors(options.color ?? shouldUseColor(streams.output));
   const rl = readline.createInterface({ input: streams.input, output: streams.output, prompt: colors.prompt("> ") });
   let exitWarningShown = false;
+  let highlightPattern: HighlightPattern | undefined;
 
   try {
     prompt(rl);
@@ -142,7 +148,35 @@ export async function runShell(
       }
 
       if (command === ".help") {
-        streams.output.write(colors.meta("Meta commands: .help, .exit, .quit\n"));
+        streams.output.write(colors.meta("Meta commands: .help, .highlight [text|/regex/i], .exit, .quit\n"));
+        exitWarningShown = false;
+        prompt(rl);
+        continue;
+      }
+
+      if (command === ".highlight" || command.startsWith(".highlight ")) {
+        const pattern = command.slice(".highlight".length).trim();
+        if (pattern.length === 0) {
+          if (highlightPattern === undefined) {
+            streams.output.write(colors.warning("Usage: .highlight <text|/regex/i>\n"));
+          } else {
+            highlightPattern = undefined;
+            streams.output.write(colors.meta("Highlighting cleared\n"));
+          }
+          exitWarningShown = false;
+          prompt(rl);
+          continue;
+        }
+
+        const result = parseHighlightPattern(pattern);
+
+        if (result instanceof Error) {
+          streams.output.write(colors.warning(`${result.message}\n`));
+        } else {
+          highlightPattern = result;
+          streams.output.write(colors.meta(`Highlighting matches for ${highlightPattern.source}\n`));
+        }
+
         exitWarningShown = false;
         prompt(rl);
         continue;
@@ -157,7 +191,12 @@ export async function runShell(
 
       if (command.length > 0) {
         exitWarningShown = false;
-        printResponse(await client.command(command), streams.output, colors.response);
+        printResponse(
+          await client.command(command),
+          streams.output,
+          colors.response,
+          highlightPattern === undefined ? undefined : colors.highlight(highlightPattern.regex),
+        );
       }
 
       prompt(rl);
@@ -181,13 +220,43 @@ function printResponse(
   response: string,
   destination: NodeJS.WritableStream = output,
   format: (value: string) => string = (value) => value,
+  highlight: (value: string) => string = (value) => value,
 ): void {
   if (response.length === 0) {
     return;
   }
 
   const value = response.endsWith("\n") ? response : `${response}\n`;
-  destination.write(format(value));
+  destination.write(format(highlight(value)));
+}
+
+function parseHighlightPattern(pattern: string): HighlightPattern | Error {
+  if (pattern.startsWith("/") && pattern.length > 1) {
+    const closingSlashIndex = pattern.lastIndexOf("/");
+    const flags = pattern.slice(closingSlashIndex + 1);
+
+    if (closingSlashIndex > 0 && /^[a-z]*$/i.test(flags)) {
+      const enabledFlags = flags.includes("g") ? flags : `${flags}g`;
+
+      try {
+        const regex = new RegExp(pattern.slice(1, closingSlashIndex), enabledFlags);
+        if (regex.test("")) {
+          return new Error("Highlight regex must not match empty text.");
+        }
+
+        return { source: pattern, regex };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return new Error(`Invalid highlight regex: ${message}`);
+      }
+    }
+  }
+
+  return { source: pattern, regex: new RegExp(escapeRegex(pattern), "g") };
+}
+
+function escapeRegex(value: string): string {
+  return value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 }
 
 export function shouldUseColor(
@@ -221,6 +290,7 @@ function createColors(enabled: boolean): {
   response: (value: string) => string;
   warning: (value: string) => string;
   meta: (value: string) => string;
+  highlight: (regex: RegExp) => (value: string) => string;
 } {
   if (!enabled) {
     return {
@@ -228,6 +298,7 @@ function createColors(enabled: boolean): {
       response: (value) => value,
       warning: (value) => value,
       meta: (value) => value,
+      highlight: () => (value) => value,
     };
   }
 
@@ -236,6 +307,7 @@ function createColors(enabled: boolean): {
     response: (value) => `\u001B[36m${value}\u001B[39m`,
     warning: (value) => `\u001B[33m${value}\u001B[39m`,
     meta: (value) => `\u001B[2m${value}\u001B[22m`,
+    highlight: (regex) => (value) => value.replace(regex, (match) => `\u001B[43m${match}\u001B[49m`),
   };
 }
 
